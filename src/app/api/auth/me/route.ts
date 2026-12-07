@@ -6,7 +6,7 @@ import { isSupabaseAdminConfigured } from "@/lib/supabase-admin";
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
-  const auth = requireSecPayAdmin(req);
+  const auth = await requireSecPayAdmin(req);
   const gw = getGatewayConfig();
   const brand = getMerchantBranding();
 

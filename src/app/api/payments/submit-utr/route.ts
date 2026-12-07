@@ -1,11 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import { requireSecPayAdmin } from "@/lib/secpay-auth";
+import { requireSecPayAdmin, verifySameOrigin } from "@/lib/secpay-auth";
 import { getSupabaseAdmin, isSupabaseAdminConfigured } from "@/lib/supabase-admin";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
-  const auth = requireSecPayAdmin(req);
+  const originCheck = verifySameOrigin(req);
+  if (!originCheck.ok) return originCheck.response;
+
+  const auth = await requireSecPayAdmin(req);
   if (!auth.ok) return auth.response;
   if (!isSupabaseAdminConfigured()) {
     return NextResponse.json({ error: "Database not configured" }, { status: 503 });

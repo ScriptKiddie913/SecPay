@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { requireSecPayAdmin } from "@/lib/secpay-auth";
+import { requireSecPayAdmin, verifySameOrigin } from "@/lib/secpay-auth";
 import { getGatewayConfig, getMerchantBranding } from "@/lib/secpay-gateway";
 import { getSupabaseAdmin, isSupabaseAdminConfigured } from "@/lib/supabase-admin";
 import { sendMerchantInvoiceEmail } from "@/lib/invoice-mailer";
@@ -8,7 +8,7 @@ import { sendMerchantInvoiceEmail } from "@/lib/invoice-mailer";
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
-  const auth = requireSecPayAdmin(req);
+  const auth = await requireSecPayAdmin(req);
   if (!auth.ok) return auth.response;
   if (!isSupabaseAdminConfigured()) {
     return NextResponse.json({ error: "Database not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY)" }, { status: 503 });
@@ -42,7 +42,6 @@ export async function GET(req: NextRequest) {
 
   const totalRevenueMinor = transactions.reduce((s, t) => s + Number(t.amount_minor || 0), 0);
 
-  // Daily revenue series (last 7 days)
   const dayMap = new Map<string, number>();
   for (let i = 6; i >= 0; i--) {
     const d = new Date(Date.now() - i * 86_400_000).toISOString().slice(0, 10);
@@ -56,14 +55,12 @@ export async function GET(req: NextRequest) {
   }
   const dailyRevenue = Array.from(dayMap.entries()).map(([date, amountMinor]) => ({ date, amountMinor }));
 
-  // Verification source breakdown
   const sourceCounts: Record<string, number> = { imap_poller: 0, webhook_hmac: 0, admin_manual: 0 };
   for (const tx of transactions) {
     const src = String(tx.verification_source || "admin_manual");
     sourceCounts[src] = (sourceCounts[src] || 0) + 1;
   }
 
-  // Provider breakdown
   const providerCounts: Record<string, number> = {};
   for (const tx of transactions) {
     const prov = String(tx.provider || "generic");
@@ -101,7 +98,10 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = requireSecPayAdmin(req);
+  const originCheck = verifySameOrigin(req);
+  if (!originCheck.ok) return originCheck.response;
+
+  const auth = await requireSecPayAdmin(req);
   if (!auth.ok) return auth.response;
   if (!isSupabaseAdminConfigured()) {
     return NextResponse.json({ error: "Database not configured" }, { status: 503 });
@@ -110,42 +110,54 @@ export async function POST(req: NextRequest) {
   const db = getSupabaseAdmin();
   const brand = getMerchantBranding();
   const body = (await req.json().catch(() => ({}))) as {
-    action?: "confirm" | "cancel" | "refund" | "delete_invoice";
+    action?: "confirm" | "cancel" | "refund" | "void_invoice";
     orderId?: string;
     invoiceId?: string;
+    reason?: string;
     utr?: string;
   };
 
   const action = body.action;
-  if (action === "delete_invoice") {
+  if (action === "void_invoice") {
     const invoiceId = String(body.invoiceId || "").trim();
+    const reason = String(body.reason || "Voided by admin").trim().slice(0, 200);
     if (!invoiceId) return NextResponse.json({ error: "invoiceId is required" }, { status: 400 });
 
-    const { data: inv } = await db
+    const { data: voidedInv, error: voidErr } = await db
       .from("secpay_invoices")
-      .select("id, invoice_number, customer_ref")
+      .update({
+        status: "voided",
+        void_reason: reason,
+        voided_at: new Date().toISOString(),
+      })
       .eq("id", invoiceId)
+      .eq("status", "issued")
+      .select("id, invoice_number, customer_ref")
       .maybeSingle();
-    if (!inv) return NextResponse.json({ error: "Invoice not found" }, { status: 404 });
 
-    const { error: delErr } = await db.from("secpay_invoices").delete().eq("id", invoiceId);
-    if (delErr) return NextResponse.json({ error: delErr.message }, { status: 500 });
+    if (voidErr) return NextResponse.json({ error: voidErr.message }, { status: 500 });
+    if (!voidedInv) {
+      return NextResponse.json({ error: "Invoice not found or already voided" }, { status: 409 });
+    }
 
-    await db.from("secpay_audit_logs").insert([
+    const { error: auditErr } = await db.from("secpay_audit_logs").insert([
       {
         admin_user: auth.username,
-        action: "invoice_deleted",
+        action: "invoice_voided",
         target_id: invoiceId,
-        details: { invoice_number: inv.invoice_number, customer_ref: inv.customer_ref },
+        details: { invoice_number: voidedInv.invoice_number, customer_ref: voidedInv.customer_ref, reason },
       },
     ]);
-    return NextResponse.json({ ok: true, deleted: invoiceId });
+    if (auditErr) {
+      return NextResponse.json({ error: `Audit write failed: ${auditErr.message}` }, { status: 500 });
+    }
+    return NextResponse.json({ ok: true, voided: invoiceId });
   }
 
   const orderId = String(body.orderId || "").trim();
   if (!orderId || !["confirm", "cancel", "refund"].includes(String(action))) {
     return NextResponse.json(
-      { error: "Valid orderId and action (confirm|cancel|refund|delete_invoice) required" },
+      { error: "Valid orderId and action (confirm|cancel|refund|void_invoice) required" },
       { status: 400 }
     );
   }
@@ -190,7 +202,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    await db.from("secpay_audit_logs").insert([
+    const { error: auditErr } = await db.from("secpay_audit_logs").insert([
       {
         admin_user: auth.username,
         action: "order_confirmed_manual",
@@ -198,6 +210,9 @@ export async function POST(req: NextRequest) {
         details: { order_ref: order.order_ref, utr, invoice_number: typedRes.invoice_number },
       },
     ]);
+    if (auditErr) {
+      return NextResponse.json({ error: `Audit write failed: ${auditErr.message}` }, { status: 500 });
+    }
 
     if (order.customer_email && typedRes.invoice_number && typedRes.period_start && typedRes.period_end) {
       void sendMerchantInvoiceEmail({
@@ -217,20 +232,39 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: true, result: typedRes });
   }
 
+  // Strict state machine transitions:
+  // cancel: ONLY from pending
+  // refund: ONLY from paid
+  const requiredPrevStatus = action === "cancel" ? "pending" : "paid";
   const nextStatus = action === "cancel" ? "cancelled" : "refunded";
-  await db
+
+  const { data: updatedOrder, error: updErr } = await db
     .from("secpay_orders")
     .update({ status: nextStatus, updated_at: new Date().toISOString() })
-    .eq("id", order.id);
+    .eq("id", order.id)
+    .eq("status", requiredPrevStatus)
+    .select("id")
+    .maybeSingle();
 
-  await db.from("secpay_audit_logs").insert([
+  if (updErr) return NextResponse.json({ error: updErr.message }, { status: 500 });
+  if (!updatedOrder) {
+    return NextResponse.json(
+      { error: `Invalid state transition: cannot ${action} an order with status '${order.status}' (requires '${requiredPrevStatus}').` },
+      { status: 409 }
+    );
+  }
+
+  const { error: auditErr } = await db.from("secpay_audit_logs").insert([
     {
       admin_user: auth.username,
       action: `order_${nextStatus}`,
       target_id: order.id,
-      details: { order_ref: order.order_ref },
+      details: { order_ref: order.order_ref, previous_status: requiredPrevStatus },
     },
   ]);
+  if (auditErr) {
+    return NextResponse.json({ error: `Audit write failed: ${auditErr.message}` }, { status: 500 });
+  }
 
   return NextResponse.json({ ok: true, status: nextStatus });
 }

@@ -86,6 +86,7 @@ interface InvoiceRow {
   amount_minor: number;
   currency: string;
   utr: string;
+  status: string;
   issued_at: string;
 }
 
@@ -324,22 +325,22 @@ export function SecPayDashboard() {
     }
   };
 
-  const handleDeleteInvoice = async (invoiceId: string, invoiceNum: string) => {
-    if (!window.confirm(`Delete invoice ${invoiceNum}? This action is logged.`)) return;
-    const key = `del:${invoiceId}`;
+  const handleVoidInvoice = async (invoiceId: string, invoiceNum: string) => {
+    if (!window.confirm(`Void invoice ${invoiceNum}? Sequential numbering is preserved and the action is logged.`)) return;
+    const key = `void:${invoiceId}`;
     setBusyKey(key);
     try {
       const res = await fetch("/api/admin/payments", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "delete_invoice", invoiceId }),
+        body: JSON.stringify({ action: "void_invoice", invoiceId }),
       });
       const json = await res.json();
       if (!res.ok) {
-        showNotice("err", json.error || "Delete failed");
+        showNotice("err", json.error || "Void failed");
         return;
       }
-      showNotice("ok", `Deleted invoice ${invoiceNum}`);
+      showNotice("ok", `Voided invoice ${invoiceNum}`);
       await loadPayments();
     } finally {
       setBusyKey(null);
@@ -537,10 +538,12 @@ export function SecPayDashboard() {
 
           <form onSubmit={handleLogin} className="space-y-3">
             <div>
-              <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--sp-text-muted)] mb-1">
+              <label htmlFor="secpay-admin-username" className="block text-[11px] font-mono uppercase tracking-wider text-[var(--sp-text-muted)] mb-1">
                 Admin Username
               </label>
               <input
+                id="secpay-admin-username"
+                name="username"
                 type="text"
                 value={loginUser}
                 onChange={(e) => setLoginUser(e.target.value)}
@@ -552,10 +555,12 @@ export function SecPayDashboard() {
             </div>
 
             <div>
-              <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--sp-text-muted)] mb-1">
+              <label htmlFor="secpay-admin-password" className="block text-[11px] font-mono uppercase tracking-wider text-[var(--sp-text-muted)] mb-1">
                 Admin Password
               </label>
               <input
+                id="secpay-admin-password"
+                name="password"
                 type="password"
                 value={loginPass}
                 onChange={(e) => setLoginPass(e.target.value)}
@@ -1013,6 +1018,7 @@ export function SecPayDashboard() {
                     <th className="px-3 py-2">Plan</th>
                     <th className="px-3 py-2">Amount</th>
                     <th className="px-3 py-2">UTR</th>
+                    <th className="px-3 py-2">Status</th>
                     <th className="px-3 py-2">Issued At</th>
                     <th className="px-3 py-2">Actions</th>
                   </tr>
@@ -1020,7 +1026,7 @@ export function SecPayDashboard() {
                 <tbody>
                   {(data?.invoices || []).length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="px-3 py-8 text-center text-[var(--sp-text-muted)]">
+                      <td colSpan={8} className="px-3 py-8 text-center text-[var(--sp-text-muted)]">
                         No invoices issued yet.
                       </td>
                     </tr>
@@ -1036,6 +1042,17 @@ export function SecPayDashboard() {
                           {fmtMoney(inv.amount_minor, inv.currency)}
                         </td>
                         <td className="px-3 py-2 font-mono text-[11px]">{inv.utr}</td>
+                        <td className="px-3 py-2">
+                          <span
+                            className={`inline-block border px-1.5 py-0.5 text-[10px] font-mono uppercase ${
+                              inv.status === "voided"
+                                ? "border-rose-600/40 bg-rose-600/10 text-rose-700 dark:text-rose-300"
+                                : "border-emerald-600/40 bg-emerald-600/10 text-emerald-700 dark:text-emerald-300"
+                            }`}
+                          >
+                            {inv.status || "issued"}
+                          </span>
+                        </td>
                         <td className="px-3 py-2 font-mono text-[11px] text-[var(--sp-text-muted)]">
                           {fmtTime(inv.issued_at)}
                         </td>
@@ -1050,12 +1067,12 @@ export function SecPayDashboard() {
                             <ArrowUpRight className="h-3 w-3" />
                           </a>
                           <button
-                            onClick={() => void handleDeleteInvoice(inv.id, inv.invoice_number)}
-                            disabled={busyKey !== null}
+                            onClick={() => void handleVoidInvoice(inv.id, inv.invoice_number)}
+                            disabled={busyKey !== null || inv.status === "voided"}
                             className="inline-flex items-center gap-1 border border-[var(--sp-border)] px-2 py-1 text-[10px] font-mono uppercase hover:border-rose-500 hover:text-rose-500 disabled:opacity-50"
                           >
                             <Trash2 className="h-3 w-3" />
-                            <span>Delete</span>
+                            <span>{inv.status === "voided" ? "Voided" : "Void"}</span>
                           </button>
                         </td>
                       </tr>

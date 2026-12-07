@@ -1,21 +1,13 @@
 -- ==============================================================================
--- SecPay — Standalone Payment Gateway Database Schema
+-- SecPay — Hardened Standalone Payment Gateway Database Schema
 -- Made by SoTaNik_AI
---
--- Tables:
---   1. secpay_orders        : Checkout orders, QR URIs, provider & status
---   2. secpay_transactions  : Immutable verified transaction ledger
---   3. secpay_invoices      : Sequential invoice records (custom merchant brand)
---   4. secpay_bank_signals  : Signed webhook & IMAP signal audit log (replay-safe)
---   5. secpay_audit_logs    : Admin action audit trail
---   6. confirm_secpay_payment() : Atomic confirmation RPC with row-level locking
 -- ==============================================================================
 
 BEGIN;
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
--- 1. Payment Orders
+-- 1. Payment Orders (with unique active amount index to prevent misattribution)
 CREATE TABLE IF NOT EXISTS public.secpay_orders (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   order_ref TEXT NOT NULL UNIQUE,
@@ -27,6 +19,7 @@ CREATE TABLE IF NOT EXISTS public.secpay_orders (
   currency TEXT NOT NULL DEFAULT 'INR',
   base_amount_minor INTEGER NOT NULL CHECK (base_amount_minor > 0),
   discount_minor INTEGER NOT NULL DEFAULT 0 CHECK (discount_minor >= 0),
+  salt_minor INTEGER NOT NULL DEFAULT 0 CHECK (salt_minor BETWEEN 0 AND 99),
   expected_amount_minor INTEGER NOT NULL CHECK (expected_amount_minor > 0),
   qr_uri TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending'
@@ -41,13 +34,17 @@ CREATE TABLE IF NOT EXISTS public.secpay_orders (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_secpay_orders_pending_unique_amount
+  ON public.secpay_orders (expected_amount_minor)
+  WHERE status = 'pending';
+
 CREATE INDEX IF NOT EXISTS idx_secpay_orders_customer_created
   ON public.secpay_orders (customer_ref, created_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_secpay_orders_status_expires
   ON public.secpay_orders (status, expires_at);
 
--- 2. Immutable Verified Transactions Ledger
+-- 2. Immutable Verified Transactions Ledger (Append-Only)
 CREATE TABLE IF NOT EXISTS public.secpay_transactions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   order_id UUID NOT NULL REFERENCES public.secpay_orders(id) ON DELETE RESTRICT,
@@ -69,7 +66,7 @@ CREATE INDEX IF NOT EXISTS idx_secpay_tx_customer_created
 CREATE INDEX IF NOT EXISTS idx_secpay_tx_verified_at
   ON public.secpay_transactions (verified_at DESC);
 
--- 3. Sequential Invoices
+-- 3. Sequential Invoices (Voidable, never deleted to preserve sequential numbering)
 CREATE SEQUENCE IF NOT EXISTS public.secpay_invoice_seq START 100001;
 
 CREATE TABLE IF NOT EXISTS public.secpay_invoices (
@@ -84,6 +81,9 @@ CREATE TABLE IF NOT EXISTS public.secpay_invoices (
   amount_minor INTEGER NOT NULL CHECK (amount_minor > 0),
   currency TEXT NOT NULL DEFAULT 'INR',
   utr TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'issued' CHECK (status IN ('issued', 'voided')),
+  void_reason TEXT,
+  voided_at TIMESTAMPTZ,
   period_start TIMESTAMPTZ NOT NULL,
   period_end TIMESTAMPTZ NOT NULL,
   issued_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS public.secpay_bank_signals (
 CREATE INDEX IF NOT EXISTS idx_secpay_signals_received
   ON public.secpay_bank_signals (received_at DESC);
 
--- 5. Admin Audit Logs
+-- 5. Admin Audit Logs (Append-Only)
 CREATE TABLE IF NOT EXISTS public.secpay_audit_logs (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   admin_user TEXT NOT NULL,
@@ -120,12 +120,51 @@ CREATE TABLE IF NOT EXISTS public.secpay_audit_logs (
 CREATE INDEX IF NOT EXISTS idx_secpay_audit_created
   ON public.secpay_audit_logs (created_at DESC);
 
--- 6. Strict Row Level Security (Service Role Only)
+-- 6. Distributed Login Rate Limiting & Session Revocation
+CREATE TABLE IF NOT EXISTS public.secpay_login_attempts (
+  attempt_key TEXT PRIMARY KEY,
+  attempt_count INTEGER NOT NULL DEFAULT 1,
+  window_reset_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.secpay_revoked_sessions (
+  jti TEXT PRIMARY KEY,
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_secpay_revoked_expires
+  ON public.secpay_revoked_sessions (expires_at);
+
+-- 7. Append-Only Enforcement Triggers on Ledger & Audit Logs
+CREATE OR REPLACE FUNCTION public.secpay_prevent_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  RAISE EXCEPTION 'Table % is append-only; % operations are prohibited.', TG_TABLE_NAME, TG_OP;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_secpay_tx_append_only ON public.secpay_transactions;
+CREATE TRIGGER trg_secpay_tx_append_only
+  BEFORE UPDATE OR DELETE ON public.secpay_transactions
+  FOR EACH ROW EXECUTE FUNCTION public.secpay_prevent_mutation();
+
+DROP TRIGGER IF EXISTS trg_secpay_audit_append_only ON public.secpay_audit_logs;
+CREATE TRIGGER trg_secpay_audit_append_only
+  BEFORE UPDATE OR DELETE ON public.secpay_audit_logs
+  FOR EACH ROW EXECUTE FUNCTION public.secpay_prevent_mutation();
+
+-- 8. Strict Row Level Security (Service Role Only)
 ALTER TABLE public.secpay_orders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.secpay_transactions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.secpay_invoices ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.secpay_bank_signals ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.secpay_audit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.secpay_login_attempts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.secpay_revoked_sessions ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS service_role_all_secpay_orders ON public.secpay_orders;
 CREATE POLICY service_role_all_secpay_orders ON public.secpay_orders
@@ -147,7 +186,15 @@ DROP POLICY IF EXISTS service_role_all_secpay_audit ON public.secpay_audit_logs;
 CREATE POLICY service_role_all_secpay_audit ON public.secpay_audit_logs
   FOR ALL TO service_role USING (true) WITH CHECK (true);
 
--- 7. Atomic Payment Confirmation RPC
+DROP POLICY IF EXISTS service_role_all_secpay_login ON public.secpay_login_attempts;
+CREATE POLICY service_role_all_secpay_login ON public.secpay_login_attempts
+  FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS service_role_all_secpay_revoked ON public.secpay_revoked_sessions;
+CREATE POLICY service_role_all_secpay_revoked ON public.secpay_revoked_sessions
+  FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+-- 9. Atomic Payment Confirmation RPC (Restricted strictly to service_role)
 CREATE OR REPLACE FUNCTION public.confirm_secpay_payment(
   p_order_id UUID,
   p_amount_minor INTEGER,
@@ -216,12 +263,20 @@ BEGIN
 
   INSERT INTO public.secpay_invoices (
     invoice_number, order_id, transaction_id, customer_ref, customer_email,
-    plan_code, duration_months, amount_minor, currency, utr, period_start, period_end
+    plan_code, duration_months, amount_minor, currency, utr, status, period_start, period_end
   ) VALUES (
     v_inv_num, v_order.id, v_tx_id, v_order.customer_ref, v_order.customer_email,
-    v_order.plan_code, v_order.duration_months, p_amount_minor, v_order.currency, p_utr, v_period_start, v_period_end
+    v_order.plan_code, v_order.duration_months, p_amount_minor, v_order.currency, p_utr, 'issued', v_period_start, v_period_end
   )
   RETURNING id INTO v_inv_id;
+
+  INSERT INTO public.secpay_audit_logs (admin_user, action, target_id, details)
+  VALUES (
+    p_source,
+    'payment_confirmed',
+    v_order.id::TEXT,
+    jsonb_build_object('order_ref', v_order.order_ref, 'utr', p_utr, 'invoice_number', v_inv_num, 'amount_minor', p_amount_minor)
+  );
 
   RETURN jsonb_build_object(
     'ok', true,
@@ -234,5 +289,12 @@ BEGIN
   );
 END;
 $$;
+
+-- 10. Lock down SECURITY DEFINER RPC & invoice sequence from anon / authenticated
+REVOKE ALL ON FUNCTION public.confirm_secpay_payment(UUID,INTEGER,TEXT,TEXT,TEXT,TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.confirm_secpay_payment(UUID,INTEGER,TEXT,TEXT,TEXT,TEXT) TO service_role;
+
+REVOKE ALL ON SEQUENCE public.secpay_invoice_seq FROM PUBLIC, anon, authenticated;
+GRANT USAGE, SELECT ON SEQUENCE public.secpay_invoice_seq TO service_role;
 
 COMMIT;

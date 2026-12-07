@@ -5,7 +5,7 @@ import { getSupabaseAdmin, isSupabaseAdminConfigured } from "@/lib/supabase-admi
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
-  const auth = requireSecPayAdmin(req);
+  const auth = await requireSecPayAdmin(req);
   if (!auth.ok) return auth.response;
   if (!isSupabaseAdminConfigured()) {
     return NextResponse.json({ error: "Database not configured" }, { status: 503 });

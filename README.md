@@ -45,7 +45,8 @@ Copy the template environment file into a local environment file and fill in you
 | Variable | Badge | Purpose |
 | :--- | :--- | :--- |
 | `SECPAY_ADMIN_USERNAME` | `REQUIRED` | Username used to sign into the SecPay Admin Console. |
-| `SECPAY_ADMIN_PASSWORD` | `REQUIRED` | Strong password verified safely on login. |
+| `SECPAY_ADMIN_PASSWORD_HASH` | `RECOMMENDED` | Salted `scrypt` password hash (`scrypt$salt$hash`) verified safely on login. |
+| `SECPAY_ADMIN_PASSWORD` | `FALLBACK` | Plaintext password fallback if `SECPAY_ADMIN_PASSWORD_HASH` is not set. |
 | `SECPAY_SESSION_SECRET` | `REQUIRED` | Random secret (16+ characters) used to sign admin session cookies. |
 
 ### 2. Database Setup
@@ -89,7 +90,8 @@ The standalone verifier in the `verifier` folder watches your bank/app alert ema
 | `IMAP_PASS` | `REQUIRED` | **16-character Gmail App Password** (do not use your regular Gmail login password). |
 | `IMAP_FOLDER` | `DEFAULT: INBOX` | Mailbox folder to watch for unread payment alerts. |
 | `IMAP_POLL_SECONDS` | `DEFAULT: 12` | How often the verifier checks for new payment alert emails. |
-| `IMAP_SENDER_FILTER` | `OPTIONAL` | Comma-separated sender keywords to filter alerts from specific banks or apps. |
+| `IMAP_SENDER_FILTER` | `REQUIRED` | Comma-separated trusted bank/app sender addresses or domains (exact match; poller refuses to start without it). |
+| `IMAP_REQUIRE_AUTH` | `DEFAULT: true` | Requires `dkim=pass` or `dmarc=pass` in `Authentication-Results` before accepting any alert email. |
 | `IMAP_SUBJECT_FILTER` | `OPTIONAL` | Comma-separated subject keywords (default: `credited,received,upi,payment,transaction`). |
 | `IMAP_AMOUNT_REGEX` | `OPTIONAL` | Custom extraction pattern if your bank uses a non-standard email layout. |
 | `IMAP_UTR_REGEX` | `OPTIONAL` | Custom reference ID pattern if your bank uses a non-standard UTR label. |

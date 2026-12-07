@@ -9,7 +9,7 @@ export async function GET(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = requireSecPayAdmin(req);
+  const auth = await requireSecPayAdmin(req);
   if (!auth.ok) return auth.response;
   if (!isSupabaseAdminConfigured()) {
     return NextResponse.json({ error: "Database not configured" }, { status: 503 });

@@ -70,6 +70,7 @@ export function computeOrderPricing(params: {
   planCode: string;
   durationMonths: number;
   customAmountMinor?: number;
+  saltMinor?: number;
 }) {
   const months = [1, 3, 6, 12].includes(params.durationMonths) ? params.durationMonths : 1;
   const plan = DEFAULT_PLANS[params.planCode.toLowerCase()];
@@ -79,8 +80,9 @@ export function computeOrderPricing(params: {
       : (plan?.monthlyMinor ?? 49900) * months;
   const discountBps = plan && !params.customAmountMinor ? DURATION_DISCOUNT_BPS[months] ?? 0 : 0;
   const discountMinor = Math.floor((baseMinor * discountBps) / 10_000);
-  const expectedMinor = Math.max(100, baseMinor - discountMinor);
-  return { baseMinor, discountMinor, expectedMinor, months };
+  const saltMinor = Math.max(0, Math.min(99, Math.floor(params.saltMinor ?? 0)));
+  const expectedMinor = Math.max(100, baseMinor - discountMinor + saltMinor);
+  return { baseMinor, discountMinor, saltMinor, expectedMinor, months };
 }
 
 export function buildCrossPlatformQrUri(params: {

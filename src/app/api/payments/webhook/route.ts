@@ -66,24 +66,10 @@ export async function POST(req: NextRequest) {
 
   const db = getSupabaseAdmin();
 
-  // Replay protection
-  const { data: existingNonce } = await db
+  // Atomic nonce replay protection: insert first and rely on UNIQUE(nonce) constraint
+  const { data: signalRow, error: nonceErr } = await db
     .from("secpay_bank_signals")
-    .select("id")
-    .eq("nonce", nonce)
-    .maybeSingle();
-  if (existingNonce) {
-    return NextResponse.json({ error: "Replay nonce detected" }, { status: 409 });
-  }
-
-  // Global UTR uniqueness
-  const { data: existingTx } = await db
-    .from("secpay_transactions")
-    .select("id")
-    .eq("utr", utr)
-    .maybeSingle();
-  if (existingTx) {
-    await db.from("secpay_bank_signals").insert([
+    .insert([
       {
         nonce,
         source,
@@ -91,13 +77,42 @@ export async function POST(req: NextRequest) {
         amount_minor: amountMinor,
         utr,
         raw_payload: payload,
-        status: "duplicate_utr",
+        status: "unmatched",
       },
-    ]);
+    ])
+    .select("id")
+    .single();
+
+  if (nonceErr) {
+    if (nonceErr.code === "23505") {
+      return NextResponse.json({ error: "Replay nonce detected" }, { status: 409 });
+    }
+    return NextResponse.json({ error: nonceErr.message }, { status: 500 });
+  }
+
+  const updateSignal = async (status: string, matchedOrderId?: string) => {
+    if (!signalRow?.id) return;
+    await db
+      .from("secpay_bank_signals")
+      .update({
+        status,
+        ...(matchedOrderId ? { matched_order_id: matchedOrderId } : {}),
+      })
+      .eq("id", signalRow.id);
+  };
+
+  // Global UTR uniqueness check
+  const { data: existingTx } = await db
+    .from("secpay_transactions")
+    .select("id")
+    .eq("utr", utr)
+    .maybeSingle();
+  if (existingTx) {
+    await updateSignal("duplicate_utr");
     return NextResponse.json({ ok: true, status: "duplicate_utr" });
   }
 
-  // Match pending order (by order_ref first, then by exact amount_minor)
+  // Match pending order by explicit order_ref first, or by globally unique expected_amount_minor
   let matchedOrder = null;
   if (orderRef) {
     const { data } = await db
@@ -116,29 +131,16 @@ export async function POST(req: NextRequest) {
       .eq("status", "pending")
       .eq("expected_amount_minor", amountMinor)
       .gt("expires_at", new Date().toISOString())
-      .order("created_at", { ascending: false })
       .limit(2);
 
+    // Strictly require a single unique pending order matching this exact salted amount
     if (candidates && candidates.length === 1) {
       matchedOrder = candidates[0];
-    } else if (candidates && candidates.length > 1) {
-      const utrMatch = candidates.find((c) => c.customer_submitted_utr === utr);
-      matchedOrder = utrMatch || candidates[0];
     }
   }
 
   if (!matchedOrder) {
-    await db.from("secpay_bank_signals").insert([
-      {
-        nonce,
-        source,
-        provider,
-        amount_minor: amountMinor,
-        utr,
-        raw_payload: payload,
-        status: "unmatched",
-      },
-    ]);
+    await updateSignal("unmatched");
     return NextResponse.json({ ok: true, status: "unmatched" });
   }
 
@@ -162,33 +164,11 @@ export async function POST(req: NextRequest) {
 
   if (rpcErr || !typedRes?.ok) {
     const sigStatus = typedRes?.error === "order_expired_late_review" ? "late_review" : "rejected";
-    await db.from("secpay_bank_signals").insert([
-      {
-        nonce,
-        source,
-        provider,
-        amount_minor: amountMinor,
-        utr,
-        matched_order_id: matchedOrder.id,
-        raw_payload: payload,
-        status: sigStatus,
-      },
-    ]);
+    await updateSignal(sigStatus, matchedOrder.id);
     return NextResponse.json({ ok: false, status: sigStatus, error: rpcErr?.message || typedRes?.error }, { status: 409 });
   }
 
-  await db.from("secpay_bank_signals").insert([
-    {
-      nonce,
-      source,
-      provider,
-      amount_minor: amountMinor,
-      utr,
-      matched_order_id: matchedOrder.id,
-      raw_payload: payload,
-      status: "matched",
-    },
-  ]);
+  await updateSignal("matched", matchedOrder.id);
 
   if (matchedOrder.customer_email && typedRes.invoice_number && typedRes.period_start && typedRes.period_end) {
     void sendMerchantInvoiceEmail({

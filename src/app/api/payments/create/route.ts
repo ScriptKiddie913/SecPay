@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import QRCode from "qrcode";
-import { requireSecPayAdmin } from "@/lib/secpay-auth";
+import { requireSecPayAdmin, verifySameOrigin } from "@/lib/secpay-auth";
 import {
   buildCrossPlatformQrUri,
   computeOrderPricing,
@@ -13,7 +13,10 @@ import { getSupabaseAdmin, isSupabaseAdminConfigured } from "@/lib/supabase-admi
 export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
-  const auth = requireSecPayAdmin(req);
+  const originCheck = verifySameOrigin(req);
+  if (!originCheck.ok) return originCheck.response;
+
+  const auth = await requireSecPayAdmin(req);
   if (!auth.ok) return auth.response;
 
   const cfg = getGatewayConfig();
@@ -72,61 +75,105 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // Expire stale pending orders
+  // Expire stale pending orders first to free up paise offsets
   await db
     .from("secpay_orders")
     .update({ status: "expired", updated_at: new Date().toISOString() })
     .eq("status", "pending")
     .lt("expires_at", new Date().toISOString());
 
-  const pricing = computeOrderPricing({
+  // Query active pending amounts so we pick an unused unique paise offset (1..99)
+  const { data: activePending } = await db
+    .from("secpay_orders")
+    .select("expected_amount_minor")
+    .eq("status", "pending");
+  const usedAmounts = new Set((activePending || []).map((r) => Number(r.expected_amount_minor)));
+
+  const baseCheck = computeOrderPricing({
     planCode,
     durationMonths,
     customAmountMinor: customMinor,
+    saltMinor: 0,
   });
 
-  const orderRef = `${cfg.orderPrefix}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
-  const qrUri = buildCrossPlatformQrUri({
-    provider,
-    upiId: cfg.upiId,
-    payeeName: cfg.payeeName,
-    expectedMinor: pricing.expectedMinor,
-    currency: cfg.currency,
-    orderRef,
-    planCode,
-    months: pricing.months,
-    customTemplate: cfg.customQrTemplate,
-  });
-
-  const expiresAt = new Date(Date.now() + cfg.ttlMinutes * 60_000).toISOString();
-
-  const { data: inserted, error: insErr } = await db
-    .from("secpay_orders")
-    .insert([
-      {
-        order_ref: orderRef,
-        customer_ref: customerRef,
-        customer_email: customerEmail,
-        plan_code: planCode,
-        duration_months: pricing.months,
-        provider,
-        currency: cfg.currency,
-        base_amount_minor: pricing.baseMinor,
-        discount_minor: pricing.discountMinor,
-        expected_amount_minor: pricing.expectedMinor,
-        qr_uri: qrUri,
-        status: "pending",
-        idempotency_key: idempotencyKey,
-        expires_at: expiresAt,
-      },
-    ])
-    .select("*")
-    .single();
-
-  if (insErr || !inserted) {
-    return NextResponse.json({ error: insErr?.message || "Failed to create order" }, { status: 500 });
+  const candidateSalts: number[] = [];
+  for (let s = 1; s <= 99; s++) {
+    if (!usedAmounts.has(baseCheck.expectedMinor + s)) {
+      candidateSalts.push(s);
+    }
+  }
+  if (candidateSalts.length === 0) {
+    return NextResponse.json(
+      { error: "All 99 unique amount slots for this price tier are currently occupied by active pending orders. Retry shortly." },
+      { status: 409 }
+    );
   }
 
-  const qrDataUrl = await QRCode.toDataURL(qrUri, { width: 260, margin: 2 });
+  const expiresAt = new Date(Date.now() + cfg.ttlMinutes * 60_000).toISOString();
+  let inserted = null;
+  let lastErrorMsg = "Failed to create order";
+
+  // Retry up to 8 times in case of concurrent unique constraint (23505) collision
+  for (let attempt = 0; attempt < Math.min(8, candidateSalts.length); attempt++) {
+    const pickIdx = crypto.randomInt(0, candidateSalts.length);
+    const saltMinor = candidateSalts.splice(pickIdx, 1)[0];
+
+    const pricing = computeOrderPricing({
+      planCode,
+      durationMonths,
+      customAmountMinor: customMinor,
+      saltMinor,
+    });
+
+    const orderRef = `${cfg.orderPrefix}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+    const qrUri = buildCrossPlatformQrUri({
+      provider,
+      upiId: cfg.upiId,
+      payeeName: cfg.payeeName,
+      expectedMinor: pricing.expectedMinor,
+      currency: cfg.currency,
+      orderRef,
+      planCode,
+      months: pricing.months,
+      customTemplate: cfg.customQrTemplate,
+    });
+
+    const { data, error: insErr } = await db
+      .from("secpay_orders")
+      .insert([
+        {
+          order_ref: orderRef,
+          customer_ref: customerRef,
+          customer_email: customerEmail,
+          plan_code: planCode,
+          duration_months: pricing.months,
+          provider,
+          currency: cfg.currency,
+          base_amount_minor: pricing.baseMinor,
+          discount_minor: pricing.discountMinor,
+          salt_minor: pricing.saltMinor,
+          expected_amount_minor: pricing.expectedMinor,
+          qr_uri: qrUri,
+          status: "pending",
+          idempotency_key: idempotencyKey,
+          expires_at: expiresAt,
+        },
+      ])
+      .select("*")
+      .single();
+
+    if (!insErr && data) {
+      inserted = data;
+      break;
+    }
+    lastErrorMsg = insErr?.message || lastErrorMsg;
+    if (insErr?.code !== "23505") break;
+  }
+
+  if (!inserted) {
+    return NextResponse.json({ error: lastErrorMsg }, { status: 409 });
+  }
+
+  const qrDataUrl = await QRCode.toDataURL(inserted.qr_uri, { width: 260, margin: 2 });
   return NextResponse.json({ ok: true, order: inserted, qrDataUrl });
 }
