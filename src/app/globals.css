@@ -1,0 +1,40 @@
+@import "tailwindcss";
+
+:root {
+  --sp-bg: #f1f5f9;
+  --sp-surface: #ffffff;
+  --sp-surface-alt: #f8fafc;
+  --sp-border: #cbd5e1;
+  --sp-border-strong: #94a3b8;
+  --sp-text: #0f172a;
+  --sp-text-muted: #475569;
+  --sp-royal: #1d4ed8;
+  --sp-royal-hover: #1e40af;
+  --sp-royal-soft: #dbeafe;
+  --sp-royal-text: #1e3a8a;
+}
+
+html.dark {
+  --sp-bg: #0b0f17;
+  --sp-surface: #111827;
+  --sp-surface-alt: #161f2e;
+  --sp-border: #273244;
+  --sp-border-strong: #3b4a62;
+  --sp-text: #f1f5f9;
+  --sp-text-muted: #94a3b8;
+  --sp-royal: #2563eb;
+  --sp-royal-hover: #3b82f6;
+  --sp-royal-soft: rgba(37, 99, 235, 0.16);
+  --sp-royal-text: #93c5fd;
+}
+
+* {
+  border-radius: 0 !important;
+}
+
+body {
+  background-color: var(--sp-bg);
+  color: var(--sp-text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-feature-settings: "tnum" 1;
+}

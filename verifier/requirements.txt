@@ -1,0 +1,2 @@
+# SecPay Cross-Platform IMAP Verifier uses Python 3.10+ standard library only (imaplib, email, hmac, urllib).
+# No third-party packages required.
